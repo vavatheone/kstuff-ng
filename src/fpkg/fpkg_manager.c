@@ -105,6 +105,7 @@ struct power_monitor_state {
     enum fpkg_patch_reuse patch_reuse;
     int security_flag_restore_pending;
     int no_retained_mounts;
+    int settle_on_resume;
     unsigned deferred_resume_polls;
 };
 
@@ -450,9 +451,27 @@ static int resume_original_fpkg_workers(struct power_monitor_state *monitor)
     uint64_t count = 0;
     if(!monitor->resume_mount_count)
         return 0;
-    if(!profile || resolve_fpkg_kekcall_target() ||
-       query_plaintext_fpkg_count(&count) || count != monitor->resume_mount_count)
+    if(!profile)
+    {
+        klog_printf("kstuff-ng: fpkg-resume: worker restore: firmware profile unavailable\n");
         return -1;
+    }
+    if(resolve_fpkg_kekcall_target())
+    {
+        klog_printf("kstuff-ng: fpkg-resume: worker restore: kekcall target unavailable\n");
+        return -1;
+    }
+    if(query_plaintext_fpkg_count(&count))
+    {
+        klog_printf("kstuff-ng: fpkg-resume: worker restore: plaintext mount query failed\n");
+        return -1;
+    }
+    if(count != monitor->resume_mount_count)
+    {
+        klog_printf("kstuff-ng: fpkg-resume: worker restore: mount count=%llu expected=%u\n",
+                   (unsigned long long)count, monitor->resume_mount_count);
+        return -1;
+    }
     for(unsigned i = 0; i < monitor->resume_mount_count; ++i)
     {
         struct fpkg_resume_mount *mount = &monitor->resume_mounts[i];
@@ -464,13 +483,31 @@ static int resume_original_fpkg_workers(struct power_monitor_state *monitor)
                        KSTUFF_FPKG_CONTROL_RESUME_WORKER,
                        KSTUFF_FPKG_PROTOCOL_VERSION, 0, context,
                        KSTUFF_FPKG_CONTROL_READY_TOKEN,
-                       KSTUFF_FPKG_CONTROL_KEKCALL) ||
-           read_early_u64(context + profile->worker_offset, &worker) ||
-           (worker >> 48) != 0xffff ||
-           read_early_kernel(context + profile->pending_offset, &pending, 1) ||
-           read_early_kernel(worker + 0xe5, &suspended, 1) ||
-           pending || (suspended & 1))
+                       KSTUFF_FPKG_CONTROL_KEKCALL))
+        {
+            klog_printf("kstuff-ng: fpkg-resume: worker restore: resume call failed mount=%u context=%#llx\n",
+                       i, (unsigned long long)context);
             return -1;
+        }
+        if(read_early_u64(context + profile->worker_offset, &worker) ||
+           (worker >> 48) != 0xffff)
+        {
+            klog_printf("kstuff-ng: fpkg-resume: worker restore: mount=%u worker=%#llx invalid\n",
+                       i, (unsigned long long)worker);
+            return -1;
+        }
+        if(read_early_kernel(context + profile->pending_offset, &pending, 1) || pending)
+        {
+            klog_printf("kstuff-ng: fpkg-resume: worker restore: mount=%u pending=%u\n",
+                       i, (unsigned)pending);
+            return -1;
+        }
+        if(read_early_kernel(worker + 0xe5, &suspended, 1) || (suspended & 1))
+        {
+            klog_printf("kstuff-ng: fpkg-resume: worker restore: mount=%u suspended=%u\n",
+                       i, (unsigned)suspended);
+            return -1;
+        }
         mount->worker_context = 0;
     }
     klog_printf("kstuff-ng: fpkg-resume: original FPKG I/O workers ready mounts=%u\n",
@@ -931,14 +968,23 @@ static int fpkg_manager_resume(struct power_monitor_state *monitor)
 {
     int reuse = monitor->patch_reuse == FPKG_PATCH_REUSE_REJECTED &&
                 !monitor->early_resume_failed && !monitor->resume_mount_count;
+    const uint32_t fw = kernel_get_fw_version() >> 16;
+    const int settle = monitor->settle_on_resume;
     monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
+    monitor->settle_on_resume = 0;
     klog_printf("kstuff-ng: fpkg-resume: %s\n",
                 reuse ? "preparation rejected; reusing verified FPKG patch"
                       : "manager: validation begin");
-    if(!reuse && monitor->resume_requested == FPKG_RESUME_REQUEST &&
-       (kernel_get_fw_version() >> 16) >= 0x1160U &&
-       wait_for_app_swap_idle(monitor->event_flag))
+    /* On 11.60-13.60 the ShellCore resume gate is released before validation
+     * so the app keepalive watchdog does not kill a suspended game, but the
+     * FPKG install still has to wait for APPSWAP/A53MM restore threads. */
+    const int need_settle = !reuse &&
+        (fw >= 0x1400U ? monitor->resume_requested == FPKG_RESUME_REQUEST : settle);
+    if(need_settle && fw >= 0x1160U && wait_for_app_swap_idle(monitor->event_flag))
+    {
+        monitor->settle_on_resume = settle;
         return 1;
+    }
     int result = restore_fpkg_ready(monitor->event_flag, reuse);
     if(!result)
         monitor->patch_reuse = FPKG_PATCH_REUSE_VERIFIED;
@@ -1069,6 +1115,24 @@ static int clear_sleep_security_flag(struct power_monitor_state *monitor)
     return 0;
 }
 
+static void complete_resume_gate_request(struct power_monitor_state *monitor,
+                                          int ready);
+/* FW 11.60-13.60: holding the ShellCore resume gate through the 6 s app-swap
+ * settle wait plus the FPKG install makes the system kill the suspended app
+ * (LncService keepalive timeout). Release app resume immediately and keep the
+ * settle wait before the install, where it still prevents A53MM collisions. */
+static int early_release_resume_gate(struct power_monitor_state *monitor)
+{
+    const uint32_t fw = kernel_get_fw_version() >> 16;
+    if(fw < 0x1160U || fw >= 0x1400U)
+        return 0;
+    monitor->settle_on_resume = 1;
+    klog_printf("kstuff-ng: fpkg-resume: FW %04x releasing app resume before validation; will settle app-swap threads before FPKG install\n",
+               (unsigned)fw);
+    complete_resume_gate_request(monitor, 1);
+    return 1;
+}
+
 static void poll_power_gate_request(struct power_monitor_state *monitor,
                                     int working, unsigned state)
 {
@@ -1193,6 +1257,8 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
         monitor->validation_required = 1;
         if(request == FPKG_RESUME_REQUEST)
             klog_printf("kstuff-ng: fpkg-resume: no retained FPKG mounts; holding app resume\n");
+        if(request == FPKG_RESUME_REQUEST)
+            (void)early_release_resume_gate(monitor);
         return;
     }
     if(monitor->resume_mount_count && count != monitor->resume_mount_count)
@@ -1222,6 +1288,8 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
                 request == FPKG_SUSPEND_CANCEL
                     ? "native suspend failed; restoring FPKG readiness"
                     : "fresh ShellCore request; holding app resume");
+    if(request == FPKG_RESUME_REQUEST)
+        (void)early_release_resume_gate(monitor);
 }
 
 static void *power_monitor_main(void *arg)
@@ -1409,6 +1477,7 @@ int fpkg_manager_start_power_monitor(void)
     g_power_monitor.patch_reuse = FPKG_PATCH_REUSE_NONE;
     g_power_monitor.security_flag_restore_pending = 0;
     g_power_monitor.deferred_resume_polls = 0;
+    g_power_monitor.settle_on_resume = 0;
     if(open_system_state_flag(&g_power_monitor.event_flag, &pattern))
     {
         power_monitor_fail_closed(&g_power_monitor, 0);
