@@ -1,22 +1,37 @@
 # kstuff-ng Rest Mode investigation status
 
-Last updated: 2026-12-28 (late evening)
+Last updated: 2026-12-30 (post-update)
 
 ## 0. TL;DR / current state
 
-- **Production/working kstuff slot:** `local/kstuff-ng-main-60a5937b` (upstream EchoStretch/kstuff-ng
-  `60a5937b`, SHA-256 `a321b48555c7e75fb8e821eb21ae30f81f3291ba1518161b4816cff79b22d5e3`).
-- **Experimental slot (BAD — DO NOT USE):** `local/kstuff-ng-fix1` (fork `vavatheone/kstuff-ng`
-  commit `9406a0c`, built by run `52385473876`, SHA-256
-  `e956cbd115755ea6c16053e32bc13648fb0c75b84b6f2a17bf45701be3cec522`).
-- `/data/pldmgr/autoload.txt` currently still starts with `local/kstuff-ng-fix1`
-  (unless reverted after this file was written).
-  Backup of the working autoload: `/data/pldmgr/autoload.txt.before-kstuff-fix`
-  (first line `local/kstuff-ng-main-60a5937b`).
-- The experimental build booted the console but **failed to come back from Rest Mode**
-  (user report; kernel log from that failed wake has not been captured yet).
-- The PS5 was unreachable (ping failed) when this file was written, so autoload has not
-  yet been reverted. No further reboot/sleep tests should be run without asking the user.
+- **Autoload target for kstuff-ng:** `local/kstuff-ng-main-82bee201` — upstream
+  EchoStretch/kstuff-ng `main` `82bee201` (2026-12-30 10:57 UTC), built by
+  `vavatheone/kstuff-ng` Actions run `52797964898`, SHA-256
+  `ae1261814c2a02e66aa1275b05f6cacf4e96e7fbede0413c585f7b790e8cc6cc`.
+  (Added 2026-12-30; takes effect on next reboot/loader start.)
+- **Fallback kstuff slot kept:** `local/kstuff-ng-main-60a5937b` (upstream `60a5937b`,
+  SHA-256 `a321b48555c7e75fb8e821eb21ae30f81f3291ba1518161b4816cff79b22d5e3`).
+- **Autoload target for ShadowMountPlus:** `local/shadowmountplus-1.7beta14a`
+  (drakmor/ShadowMountPlus prerelease `1.7beta14a`, published 2026-12-23 20:47 UTC,
+  ELF 3,667,760 bytes). Added 2026-12-30; takes effect on next reboot.
+  Old `repo/shadowmountplus@e8cce5d1` (`v1.17beta13b`) is still in place as fallback.
+- **Bad experimental kstuff slot `local/kstuff-ng-fix1` (fork `9406a0c`) was removed
+  and deleted from the console on 2026-12-30**; its branch is preserved only in the
+  fork as `experiment/early-release-v1`.
+- `/data/pldmgr/autoload.txt` now:
+  - `local/kstuff-ng-main-82bee201`
+  - `!3000`
+  - `local/shadowmountplus-1.7beta14a`
+  - `!3000`
+  - `repo/nanodns@e8cce5d1`
+- Backups: `/data/pldmgr/autoload.txt.before-kstuff-fix` (original main-60a5937b
+  stack) and `/data/pldmgr/autoload.txt.before-dec30-update` (fix1 stack).
+- **Reboot pending:** the running console was still booted with the previous
+  kstuff/ShadowMount processes (ShadowMount log showed v1.17beta13b, build
+  2026-12-23T17:33:08Z). No reboot was triggered; ask the user before rebooting.
+- Rest Mode wake bug: not fixed yet by upstream `82bee201` (no gate/worker changes in
+  the 17 commits after `60a5937b`, though `8f87ebef` and `c8f21363` touch 11.60 paths).
+  Re-test with logging after the update.
 
 ## 1. Environment
 
@@ -97,6 +112,28 @@ Last updated: 2026-12-28 (late evening)
 - Net result: worker restore fails, gate is denied, app is killed, display handoff gets
   stuck. PR #131 fixed the A53MM panic but introduced/exposed this app-kill path on
   11.60.
+
+### 2.3 Upstream update applied 2026-12-30 (`82bee201`)
+
+- Latest upstream `EchoStretch/kstuff-ng` `main`: `82bee201` (2026-12-30 10:57 UTC,
+  "perf(fpkg): escalate alias-1423 race copy window (0x20000 -> 0x60000 -> 0x171140)").
+- `60a5937b...82bee201` is 17 commits. Relevant `< 14.00` / core changes:
+  - `8f87ebef` fpkg(a53): validate polled MSGBUF read replies and use kevent on < 14.00
+  - `c8f21363` core: top up and freeze kmalloc pool before IDT handover on all firmwares
+  - `3e3adc75` fix(uelf): log and forward unhandled kernel #GP to stock int13_handler
+  - `5accaea0`, `e1da1893`, `8bd0c39b`, `dcffa506`, etc.
+  - No commits change `poll_power_gate_request` / `wait_for_app_swap_idle` /
+    `resume_original_fpkg_workers`; the Rest Mode gate/keepalive issue is expected to
+    remain until separately fixed.
+- Built in fork `vavatheone/kstuff-ng` run `52797964898`; installed as
+  `local/kstuff-ng-main-82bee201` (SHA-256 `ae1261814c2a02e66aa1275b05f6cacf4e96e7fbede0413c585f7b790e8cc6cc`).
+- Also updated ShadowMountPlus to prerelease `1.7beta14a` (2026-12-23 20:47 UTC) in
+  slot `local/shadowmountplus-1.7beta14a` (old repo slot kept). Upstream default branch
+  `1.7` is at `34206a50`; installed prior slot was `v1.17beta13b` build
+  2026-12-23T17:33:08Z (latest non-prerelease).
+- Bad `kstuff-ng-fix1` slot was deleted; `/data/pldmgr/autoload.txt` now points to
+  `kstuff-ng-main-82bee201` and `shadowmountplus-1.7beta14a`.
+- Verification of the new kstuff build requires a reboot/loader restart (not yet done).
 
 ## 3. First experimental fix and why it was not safe
 
@@ -183,15 +220,22 @@ Artifact: `kstuff.elf` 2,217,144 bytes, SHA-256
 
 ## 5. Next iteration plan (do not repeat the same mistake)
 
-### Step 0 — recovery/revert (requires console WFM + user approval)
+### Step 0 — recovery/revert (completed 2026-12-30)
 
-1. Restore `/data/pldmgr/autoload.txt` from
-   `/data/pldmgr/autoload.txt.before-kstuff-fix` (first line back to
-   `local/kstuff-ng-main-60a5937b`).
-2. Verify autoload content; remove `/data/pldmgr/payloads/local/kstuff-ng-fix1`
-   (bad slot). Old slot remains untouched.
-3. Do not reboot or run Rest Mode tests without explicit user approval; user must save
-   and stop playing first.
+1. Restored autoload off the bad slot; `/data/pldmgr/autoload.txt` now points to
+   `local/kstuff-ng-main-82bee201` and `local/shadowmountplus-1.7beta14a`.
+2. Deleted `/data/pldmgr/payloads/local/kstuff-ng-fix1`; old slots remain in place.
+3. Reboot/loader restart pending: do not reboot or run Rest Mode tests without explicit
+   user approval; user must save and stop playing first.
+
+### Step 0b — baseline test of updated upstream stack
+
+- With user approval and after reboot, confirm `82bee201` and ShadowMount `1.7beta14a`
+  are running via kernel/debug logs.
+- Reproduce Rest Mode wake with Yōtei suspended exactly once, capturing the kernel log
+  before any power cycle:
+  - if it still kills Yōtei / denies gate, proceed to instrumented baseline;
+  - if `8f87ebef`/`c8f21363` changed behavior, re-evaluate worker restore and timing.
 
 ### Step 1 — instrumented baseline (diagnose, no behavior change)
 
