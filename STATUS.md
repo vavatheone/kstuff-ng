@@ -1,6 +1,42 @@
 # kstuff-ng Rest Mode investigation status
 
-Last updated: 2026-12-30 (post-update)
+Last updated: 2026-12-30 (post-update + controlled wake tests)
+
+## 0.0 BREAKTHROUGH — controlled Rest Mode tests on `82bee201` + SMP `1.7beta14a`
+
+- **Wake test 1 (no outfit manager loaded): SUCCESS.**
+  - Console slept 18:16:57 → woke 18:18:02 (PS clock).
+  - Kernel log shows `[Syscore App] Resume App : 0x18 PPSA26344 => SCE_OK`,
+    `[SceLncService] Completed resuming PPSA26344`,
+    `[AvControl] video owner is switched to registered app(appId=0x18)`.
+  - No AppCrash, no frozen keepalive, no Kill App, no coredump/FPKG resume failure;
+    Yōtei (pid 108) stayed running. Log saved: `%TEMP%\yotei_diag\kernel_wake_82bee201.log`.
+- **Wake test 2 (new outfit manager loaded, `ada-lunar-qipao` active): FAILED.**
+  - Slept 18:20:46 → woke 18:22:04 (only ~78 seconds of sleep!).
+  - At resume, **Yōtei crashed immediately**: `SCE_SYSCORE_EVENT_APP_CRASH`,
+    `SceLncService AppCrash: pid={0x0000006c} appId={0x00000018}`, `mDBG: Debughandler
+    crashed(108:101944 code 0xb)`, coredump sequence, debug handler failure 0x3a.
+  - Only after that did kstuff show its gate/validation sequence: `fresh ShellCore
+    request; holding app resume`, `app swap settled after 6500 ms threads=16`,
+    `FPKG patch installed successfully`, `original FPKG worker restore failed`,
+    `request=0x1 denied`; system killed Yōtei (`Kill App : 0x18`) + frozen keepalive.
+  - Watcher log shows the outfit equip program woke and logged `EQUIP hero changed;
+    restoring what remains`, then alpha write/verify failed because the game was already
+    going down. Saved logs: `kernel_wake2_mod.log`, `sm_debug_wake2_mod.log`,
+    `watcher2.log`, `child2.log` in `%TEMP%\yotei_diag`.
+- **Conclusion so far:** the Rest Mode failure in these tests is triggered by the outfit
+  mod being active while Yōtei is suspended; it is not simply a fixed sleep-duration
+  issue (failure at ~78 s vs success at ~65 s without mod). The earlier "kstuff wake
+  bug" symptoms (frozen keepalive, worker restore fail, denied gate, black screen) are
+  downstream of the game crashing at resume. Longer sleep may increase the chance but is
+  not required; kstuff's handling of a crashed suspended app still turns it into the
+  console-level hang.
+- **Next isolation test:** run Yōtei with the manager/input hook loaded but outfit
+  disabled (`enabled=0`, no equip child) and sleep/wake. If that succeeds, the active
+  equip child / game modifications are the trigger; then implement suspend-aware mod
+  behaviour (cleanly unequip/stop equip child and restore game state when system leaves
+  WORKING, reapply after wake) and retest. If it also crashes, the watcher's hooks/preset
+  state alone are incompatible with app-swap resume.
 
 ## 0. TL;DR / current state
 
